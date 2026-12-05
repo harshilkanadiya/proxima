@@ -53,6 +53,7 @@ class Orderbook{
     bool CanMatch(Side side, Price price) const;
     bool CanFullyFill(Side side, Price price, Quantity quantity) const;
     Trades MatchOrders();
+    void CancelOrderInternal(OrderId orderId);
 
     void OnOrderAdded(OrderPointer order);
     void OnOrderCancelled(OrderPointer order);

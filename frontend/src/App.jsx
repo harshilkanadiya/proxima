@@ -40,7 +40,12 @@ function App() {
       });
       
       const result = await response.json();
-      
+
+      if (!response.ok) {
+        alert(result.error || "Order rejected");
+        return;
+      }
+
       if (result.trades && result.trades.length > 0) {
         // Add new trades to our log
         setMyTrades(prev => [...result.trades, ...prev]);

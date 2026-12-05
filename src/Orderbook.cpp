@@ -37,37 +37,44 @@ Trades Orderbook::AddOrder(OrderPointer order){
     //duplicate check
     if(orders_.contains(order->GetOrderId())) return {};
 
-    // If it's a Market Buy, price it at the highest Ask (worst price)
-    // so it crosses the spread and matches everything.
-    
+    // Market and FillAndKill orders are immediate-or-cancel:
+    // whatever doesn't match right away must not rest in the book.
+    const bool immediateOrCancel =
+        order->GetOrderType() == OrderType::Market ||
+        order->GetOrderType() == OrderType::FillAndKill;
 
-    //check out our cache (data_) to see if enough quantity exist befor matching
-    if(order->GetOrderType() == OrderType::FillOrKill && 
+    // Market orders: price at the worst level on the opposite side
+    // so the order crosses the spread and can sweep every level.
+    if (order->GetOrderType() == OrderType::Market) {
+        if (order->GetSide() == Side::Buy) {
+            if (asks_.empty()) return {}; // Market Buy needs sellers
+            order->ToGoodTillCancel(asks_.rbegin()->first); // highest ask
+        } else {
+            if (bids_.empty()) return {}; // Market Sell needs buyers
+            order->ToGoodTillCancel(bids_.rbegin()->first); // lowest bid
+        }
+    }
+
+    // FillAndKill: reject if nothing can match right now
+    if (order->GetOrderType() == OrderType::FillAndKill &&
+        !CanMatch(order->GetSide(), order->GetPrice())) {
+        return {};
+    }
+
+    // FillOrKill: reject unless the whole quantity can fill immediately
+    if(order->GetOrderType() == OrderType::FillOrKill &&
        !CanFullyFill(order->GetSide(), order->GetPrice(), order->GetInitialQuantity())){
-         return{}; //reejcted as cannot fill immediately
+         return{};
     }
 
     OrderPointers::iterator iterator;
-    
-    //handle Buy Orders
+
     if(order->GetSide() == Side::Buy){
         auto& orders = bids_[order->GetPrice()];
         orders.push_back(order);
         iterator = std::next(orders.begin(),orders.size()-1);
-    } 
-    //handle Sell Orders (The missing piece!)
-    else {
-      if (order->GetOrderType() == OrderType::Market) {
-        if (order->GetSide() == Side::Buy) {
-            if (asks_.empty()) return {}; // Market Buy needs sellers
-            Price worstAsk = asks_.rbegin()->first;
-            order->ToGoodTillCancel(worstAsk);
-        } else {
-            if (bids_.empty()) return {}; // Market Sell needs buyers
-            Price worstBid = bids_.rbegin()->first;
-            order->ToGoodTillCancel(worstBid);
-        }
-    }  auto& orders = asks_[order->GetPrice()];
+    } else {
+        auto& orders = asks_[order->GetPrice()];
         orders.push_back(order);
         iterator = std::next(orders.begin(),orders.size()-1);
     }
@@ -77,15 +84,28 @@ Trades Orderbook::AddOrder(OrderPointer order){
     OnOrderAdded(order);
 
     // Trigger Matching Engine
-    return MatchOrders();
+    Trades trades = MatchOrders();
+
+    // Cancel any unfilled remainder of an immediate-or-cancel order
+    if (immediateOrCancel) {
+        CancelOrderInternal(order->GetOrderId());
+    }
+
+    return trades;
 }
 
 // logic : cancel order
 void Orderbook::CancelOrder(OrderId orderId){
     std::scoped_lock lock(ordersMutex_);
+    CancelOrderInternal(orderId);
+}
+
+// caller must hold ordersMutex_
+void Orderbook::CancelOrderInternal(OrderId orderId){
     if(!orders_.contains(orderId)) return;
 
-    const auto& [order,iterator]= orders_.at(orderId);
+    // copy out before erasing: the map entry owns these values
+    auto [order, iterator] = orders_.at(orderId);
     orders_.erase(orderId);
 
     if(order->GetSide() == Side::Buy){
@@ -153,8 +173,8 @@ Trades Orderbook::MatchOrders(){
 
         // clean up empty levels *after* the inner loop 
         // to avoid invalidating the iterators used in the loop.
-        if (bids_.begin()->second.empty()) bids_.erase(bidPrice);
-        if (asks_.begin()->second.empty()) asks_.erase(askPrice);
+        if (bids_.begin()->second.empty()) bids_.erase(bids_.begin());
+        if (asks_.begin()->second.empty()) asks_.erase(asks_.begin());
     }
 
     // FillAndKill Logic: If the incoming order was FAK, cancel whatever is left
@@ -167,29 +187,23 @@ Trades Orderbook::MatchOrders(){
 bool Orderbook::CanFullyFill(Side side, Price price, Quantity quantity) const{
     if(!CanMatch(side,price)) return false;
 
-    std::optional<Price> threshold;
-    if(side == Side::Buy){
-        const auto& [askPrice, _] = *asks_.begin();
-        threshold = askPrice;
-    }else {
-        const auto& [bidPrice, _] = *bids_.begin();
-        threshold = bidPrice;
-    }
-
-    for(const auto& [levelPrice, levelData] : data_){
-        //filters: ignore prices that are worse than our limits
-        if(threshold.has_value() &&
-           ((side == Side::Buy && levelPrice > price ) || 
-             (side == Side::Sell && levelPrice <price))){
-                continue;
+    // Walk the opposite book from best price outward, summing remaining
+    // quantity at every level our limit price is willing to trade at.
+    auto enoughLiquidity = [&](const auto& book, auto withinLimit) {
+        for (const auto& [levelPrice, orders] : book) {
+            if (!withinLimit(levelPrice)) break;
+            for (const auto& o : orders) {
+                Quantity q = o->GetRemainingQuantity();
+                if (quantity <= q) return true;
+                quantity -= q;
+            }
         }
+        return false;
+    };
 
-        // Optimistic matching: Check if cached quantity is enough
-        if (quantity <= levelData.quantity) return true;
-        quantity -= levelData.quantity;
-    }
-
-    return false;
+    if (side == Side::Buy)
+        return enoughLiquidity(asks_, [price](Price p) { return p <= price; });
+    return enoughLiquidity(bids_, [price](Price p) { return p >= price; });
 }
 
 bool Orderbook::CanMatch(Side side, Price price) const {
