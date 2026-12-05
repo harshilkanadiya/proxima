@@ -12,6 +12,7 @@ app.use(express.json());
 
 //initialize the C++ Engine
 const engine = new addon.Orderbook();
+let nextOrderId = 1;
 console.log("✅ C++ Trading Engine Loaded Successfully!");
 
 //HTTP SERVER
@@ -46,9 +47,17 @@ wss.on('connection', (ws) => {
 
 app.post('/order', (req, res) => {
     const { type, side, price, quantity } = req.body;
-    
 
-    const orderId = Math.floor(Math.random() * 1000000);
+    const isInt = (v) => Number.isInteger(v);
+    if (!isInt(type) || type < 0 || type > 4 ||
+        (side !== 0 && side !== 1) ||
+        !isInt(quantity) || quantity <= 0 ||
+        !isInt(price) || (type !== 3 && price <= 0)) {
+        return res.status(400).json({ error: "Invalid order: need integer type 0-4, side 0/1, quantity > 0, and price > 0 for non-market orders" });
+    }
+
+    // Monotonic IDs: random IDs could collide, and the engine silently drops duplicates
+    const orderId = nextOrderId++;
 
     console.log(`📩 Received Order: ${side === 0 ? "BUY" : "SELL"} ${quantity} @ ${price}`);
 

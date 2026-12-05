@@ -74,7 +74,12 @@ Napi::Value OrderbookWrapper::AddOrder(const Napi::CallbackInfo& info) {
     Napi::Array result = Napi::Array::New(env, trades.size());
     for(size_t i=0; i<trades.size() ; ++i) {
         Napi::Object trade = Napi::Object::New(env);
-        trade.Set("price", trades[i].bidTrade.price);
+        // Execution happens at the resting order's price, i.e. the side
+        // opposite to the incoming order (a market buy priced at the worst
+        // ask must still report the ask it actually hit).
+        Price execPrice = (side == Side::Buy) ? trades[i].askTrade.price
+                                              : trades[i].bidTrade.price;
+        trade.Set("price", execPrice);
         trade.Set("quantity", trades[i].bidTrade.quantity);
 
         // Convert uint64 to string for JS safety (JS loses precision > 2^53)
